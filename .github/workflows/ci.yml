@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            arch: x64
+          # windows-11-arm is a native ARM64 runner: the tests there run the
+          # ARM64 PDFium for real.
+          - os: windows-11-arm
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      # PDFium from bblanchon/pdfium-binaries, checked against its SHA-256.
+      - run: pwsh ./fetch-pdfium.ps1 -Arch ${{ matrix.arch }}
+      - run: cargo build --locked
+      - run: cargo test --locked --release
