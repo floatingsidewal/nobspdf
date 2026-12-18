@@ -10,6 +10,7 @@ mod recent;
 mod register;
 mod reveal;
 mod single;
+mod titlebar;
 
 #[cfg(test)]
 mod tests;

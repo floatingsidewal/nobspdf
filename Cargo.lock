@@ -1895,6 +1895,7 @@ dependencies = [
  "libloading",
  "miniz_oxide 0.8.9",
  "png",
+ "raw-window-handle",
  "rfd",
  "windows",
  "winreg",

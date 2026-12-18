@@ -211,6 +211,7 @@ struct App {
 impl App {
     fn new(cc: &eframe::CreationContext, path: Option<PathBuf>) -> App {
         setup_style(&cc.egui_ctx);
+        crate::titlebar::dark(cc);
         let c = cc.egui_ctx.clone();
         let link = doc::start(move || c.request_repaint());
         let (tx, pipe) = std::sync::mpsc::channel();
