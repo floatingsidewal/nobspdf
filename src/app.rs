@@ -221,9 +221,16 @@ impl App {
             c.send_viewport_cmd(egui::ViewportCommand::Focus);
             c.request_repaint();
         });
-        let recent = Recent::load();
-        let mut app = App {
-            ctx: cc.egui_ctx.clone(),
+        let mut app = App::with(cc.egui_ctx.clone(), link, pipe, Recent::load());
+        if let Some(p) = path {
+            app.open(p, None);
+        }
+        app
+    }
+
+    fn with(ctx: egui::Context, link: Link, pipe: std::sync::mpsc::Receiver<PathBuf>, recent: Recent) -> App {
+        App {
+            ctx,
             link,
             pipe,
             sidebar: recent.sidebar,
@@ -266,11 +273,7 @@ impl App {
             ask: None,
             closing: false,
             mark: None,
-        };
-        if let Some(p) = path {
-            app.open(p, None);
         }
-        app
     }
 
     fn rev(&self) -> u64 {
@@ -619,7 +622,8 @@ impl App {
         if ctrl && pressed(Key::Z) {
             self.undo();
         }
-        if ctrl && pressed(Key::C) {
+        // Ctrl+C arrives as a copy event, never as a key press.
+        if self.ctx.input(|i| i.events.contains(&egui::Event::Copy)) {
             self.copy();
         }
         if ctrl && pressed(Key::A) {
@@ -1286,6 +1290,13 @@ impl App {
                         Some((i, c)) => {
                             self.sel = Some((i, c, c));
                             self.selecting = true;
+                            // A drag, unlike a click, leaves the search box
+                            // focused, and Ctrl+C would go there.
+                            ui.memory_mut(|m| {
+                                if let Some(id) = m.focused() {
+                                    m.surrender_focus(id);
+                                }
+                            });
                         }
                         None => {
                             self.panning = true;
@@ -1875,4 +1886,108 @@ fn setup_style(ctx: &egui::Context) {
         s.text_styles.insert(T::Button, FontId::proportional(13.5));
         s.text_styles.insert(T::Small, FontId::proportional(12.0));
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pdfium::TChar;
+    use egui::{Event, Modifiers, OutputCommand, PointerButton, RawInput};
+    use std::sync::mpsc::{Receiver, Sender, channel};
+
+    /// The window without a window: one page reading "Hello", and no PDF thread.
+    struct Rig {
+        app: App,
+        time: f64,
+        _ends: (Receiver<Cmd>, Sender<Msg>, Sender<PathBuf>),
+    }
+
+    impl Rig {
+        fn new() -> Rig {
+            let ctx = egui::Context::default();
+            setup_style(&ctx);
+            let (tx, cmds) = channel();
+            let (msgs, rx) = channel();
+            let (paths, pipe) = channel();
+            let mut app = App::with(ctx, Link { tx, rx, want: Default::default() }, pipe, Recent::default());
+            app.info = Some(DocInfo { rev: 0, sizes: vec![(612.0, 792.0)], can_undo: false, edits: 0 });
+            let chars = "Hello".chars().enumerate().map(|(i, c)| {
+                let x = 0.2 + 0.1 * i as f32;
+                TChar { c, r: [x, 0.1, x + 0.1, 0.15] }
+            });
+            app.data.insert(0, Arc::new(PageData { chars: chars.collect(), fields: vec![] }));
+            let mut rig = Rig { app, time: 0.0, _ends: (cmds, msgs, paths) };
+            rig.frame(vec![]);
+            rig.frame(vec![]);
+            rig
+        }
+
+        /// Runs one frame; returns the text it put on the clipboard.
+        fn frame(&mut self, events: Vec<Event>) -> Vec<String> {
+            self.time += 0.1;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0))),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            let ctx = self.app.ctx.clone();
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut out = ctx.run_ui(input, |ui| eframe::App::ui(&mut self.app, ui, &mut frame));
+            out.textures_delta.clear();
+            let texts = out.platform_output.commands.into_iter().filter_map(|c| match c {
+                OutputCommand::CopyText(t) => Some(t),
+                _ => None,
+            });
+            texts.collect()
+        }
+
+        /// Drags with the mouse from the first letter to the last.
+        fn drag_over_text(&mut self) {
+            // The page's place on screen: under the 44-point toolbar.
+            let lay = Lay::new(&[(612.0, 792.0)], self.app.zoom, self.app.view.x);
+            let r = lay.rect(0).translate(vec2(0.0, 44.0) - self.app.offset);
+            let at = |u: f32| pos2(r.min.x + u * r.width(), r.min.y + 0.125 * r.height());
+            let button = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            self.frame(vec![Event::PointerMoved(at(0.22))]);
+            self.frame(vec![button(at(0.22), true)]);
+            self.frame(vec![Event::PointerMoved(at(0.5))]);
+            self.frame(vec![Event::PointerMoved(at(0.68))]);
+            self.frame(vec![button(at(0.68), false)]);
+            assert_eq!(self.app.sel, Some((0, 0, 4)), "the drag selects the word");
+        }
+
+        fn focus_search(&mut self) {
+            self.app.search.open = true;
+            self.app.search.focus = true;
+            self.frame(vec![]);
+            self.frame(vec![]);
+            assert!(self.app.ctx.text_edit_focused());
+        }
+    }
+
+    // egui-winit sends Ctrl+C as Event::Copy, with no key event.
+
+    #[test]
+    fn copy_event_copies_the_selection() {
+        let mut rig = Rig::new();
+        rig.drag_over_text();
+        assert_eq!(rig.frame(vec![Event::Copy]), ["Hello"]);
+    }
+
+    #[test]
+    fn copy_event_belongs_to_a_focused_text_box() {
+        let mut rig = Rig::new();
+        rig.drag_over_text();
+        rig.focus_search();
+        assert!(rig.frame(vec![Event::Copy]).is_empty());
+    }
+
+    #[test]
+    fn selecting_text_takes_the_keyboard_from_the_search_box() {
+        let mut rig = Rig::new();
+        rig.focus_search();
+        rig.drag_over_text();
+        assert_eq!(rig.frame(vec![Event::Copy]), ["Hello"]);
+    }
 }
